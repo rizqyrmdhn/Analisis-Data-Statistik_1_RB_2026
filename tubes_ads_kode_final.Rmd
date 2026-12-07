@@ -1,0 +1,338 @@
+---
+title: "Tubes ADS - Perbedaan IPK Berdasarkan Keterlibatan Kemahasiswaan"
+author: "Elll"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+## 1. Package
+
+```{r package}
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+packages <- c("readxl", "dplyr", "ggplot2", "car", "rstatix", "effectsize")
+baru <- packages[!packages %in% rownames(installed.packages())]
+if (length(baru) > 0) install.packages(baru)
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(car)
+library(rstatix)
+library(effectsize)
+```
+
+## 2. Import Data
+
+Letakkan file Excel di folder yang sama dengan file Rmd ini. Kode akan mencari
+file secara otomatis (folder kerja, folder file Rmd, Documents, Downloads, Desktop).
+Jika tetap tidak ketemu, RStudio membuka jendela pilih file (jalankan chunk secara
+manual, bukan Knit).
+
+```{r import}
+nama_target <- "Data_Clean_SainsData_3Kolom.xlsx"   # ubah jika nama file Anda berbeda
+
+# Folder tempat mencari file
+folder_cari <- c(
+  getwd(),
+  tryCatch(dirname(rstudioapi::getSourceEditorContext()$path),
+           error = function(e) NA_character_),
+  file.path(Sys.getenv("USERPROFILE"), c("Documents", "Downloads", "Desktop")),
+  path.expand(c("~", "~/Documents", "~/Downloads", "~/Desktop"))
+)
+folder_cari <- unique(folder_cari[!is.na(folder_cari) & dir.exists(folder_cari)])
+
+# Nama file dengan spasi / garis bawah / huruf besar-kecil dianggap sama
+normalisasi <- function(x) tolower(gsub("[ _()0-9]+", "", x))
+
+semua_xlsx <- unlist(lapply(folder_cari, list.files,
+                            pattern = "\\.xlsx$", full.names = TRUE))
+semua_xlsx <- semua_xlsx[!grepl("^~\\$", basename(semua_xlsx))]
+
+cocok <- semua_xlsx[normalisasi(basename(semua_xlsx)) == normalisasi(nama_target)]
+
+if (length(cocok) > 0) {
+  file_excel <- cocok[1]
+} else if (interactive()) {
+  message("File '", nama_target, "' tidak ditemukan. Silakan pilih file Excel-nya.")
+  file_excel <- file.choose()
+} else {
+  stop("File '", nama_target, "' tidak ditemukan. Folder yang dicek: ",
+       paste(folder_cari, collapse = "; "))
+}
+
+# Pakai sheet "Data_Bersih" bila ada, kalau tidak pakai sheet pertama
+sheet_tersedia <- excel_sheets(file_excel)
+sheet_pakai <- if ("Data_Bersih" %in% sheet_tersedia) "Data_Bersih" else sheet_tersedia[1]
+
+data_mentah <- as.data.frame(read_excel(file_excel, sheet = sheet_pakai))
+
+cat("File yang dipakai :", file_excel, "\n")
+cat("Sheet yang dipakai:", sheet_pakai, "\n")
+cat("Dimensi data      :", dim(data_mentah), " (seharusnya 172 3)\n")
+cat("Nama kolom        :", paste(names(data_mentah), collapse = " | "), "\n\n")
+head(data_mentah)
+```
+
+## 3. Data Preparation
+
+### 3a. Pembersihan dan Pengecekan Data
+
+Kolom IPK dan kolom keterlibatan dikenali otomatis dari namanya, lalu diberi nama
+baru `IPK` dan `Kelompok`.
+
+```{r prep}
+kol_ipk <- grep("ipk", names(data_mentah), ignore.case = TRUE, value = TRUE)[1]
+kol_grup <- grep("keterlibatan|organisasi", names(data_mentah),
+                 ignore.case = TRUE, value = TRUE)[1]
+
+if (is.na(kol_ipk) || is.na(kol_grup)) {
+  stop("Kolom IPK / Keterlibatan tidak ditemukan. Nama kolom yang ada: ",
+       paste(names(data_mentah), collapse = ", "))
+}
+
+data_anova <- data.frame(
+  IPK      = as.numeric(gsub(",", ".", as.character(data_mentah[[kol_ipk]]))),
+  Kelompok = trimws(as.character(data_mentah[[kol_grup]])),
+  stringsAsFactors = FALSE
+)
+
+# Cek missing value, lalu buang
+colSums(is.na(data_anova))
+data_anova <- na.omit(data_anova)
+data_anova$Kelompok <- factor(data_anova$Kelompok)
+
+# Cek rentang IPK (hasil harus kosong)
+summary(data_anova$IPK)
+data_anova[data_anova$IPK < 0 | data_anova$IPK > 4, ]
+
+# Cek kelompok
+levels(data_anova$Kelompok)
+table(data_anova$Kelompok)   # seharusnya 23, 92, 27, 30
+nrow(data_anova)             # seharusnya 172
+```
+
+### 3b. Pengaturan Warna dan Tema Grafik
+
+```{r tema}
+warna_default <- c(
+  "Aktif kegiatan akademik"        = "#2E9E4F",  # hijau
+  "Aktif organisasi kemahasiswaan" = "#E04646",  # merah
+  "Lainnya"                        = "#3A7BD5",  # biru
+  "Tidak Aktif"                    = "#F2B632"   # kuning
+)
+
+# Jika nama kategori di data cocok dengan palet, pakai palet itu.
+# Jika tidak cocok, warna dibuat otomatis agar grafik tetap jalan.
+tingkat <- levels(data_anova$Kelompok)
+if (all(tingkat %in% names(warna_default))) {
+  warna_kelompok <- warna_default[tingkat]
+} else {
+  warna_kelompok <- setNames(scales::hue_pal()(length(tingkat)), tingkat)
+}
+
+# Membungkus label panjang menjadi beberapa baris agar bisa ditulis datar
+bungkus_label <- function(x, lebar = 14) {
+  vapply(strwrap(x, width = lebar, simplify = FALSE),
+         paste, character(1), collapse = "\n")
+}
+
+tema_grafik <- theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title    = element_text(hjust = 0.5, face = "bold"),
+        plot.subtitle = element_text(hjust = 0.5),
+        axis.text.x   = element_text(angle = 0, hjust = 0.5, lineheight = 0.9))
+
+warna_kelompok
+```
+
+## 4. Statistik Deskriptif
+
+```{r deskriptif}
+statistik_deskriptif <- data_anova %>%
+  group_by(Kelompok) %>%
+  summarise(
+    Jumlah          = n(),
+    Rata_Rata_IPK   = mean(IPK),
+    Median_IPK      = median(IPK),
+    Standar_Deviasi = sd(IPK),
+    Minimum         = min(IPK),
+    Maksimum        = max(IPK),
+    .groups = "drop"
+  ) %>%
+  as.data.frame()
+
+print(statistik_deskriptif)
+```
+
+## 5. Exploratory Data Analysis (Grafik)
+
+### 5a. Jumlah Mahasiswa per Kategori (Diagram Batang)
+
+```{r grafik-jumlah}
+# Batang diurutkan dari jumlah terbanyak ke tersedikit
+grafik_jumlah <- ggplot(statistik_deskriptif,
+                        aes(x = reorder(Kelompok, -Jumlah), y = Jumlah, fill = Kelompok)) +
+  geom_col(color = "black", width = 0.7) +
+  geom_text(aes(label = Jumlah), vjust = -0.5, size = 5) +
+  scale_fill_manual(values = warna_kelompok) +
+  scale_x_discrete(labels = bungkus_label) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Distribusi Mahasiswa Berdasarkan Keterlibatan",
+       x = "Kategori Keterlibatan", y = "Jumlah Mahasiswa") +
+  tema_grafik
+
+print(grafik_jumlah)
+```
+
+### 5b. Boxplot IPK
+
+```{r grafik-boxplot}
+grafik_boxplot <- ggplot(data_anova, aes(x = Kelompok, y = IPK, fill = Kelompok)) +
+  geom_boxplot(color = "black", width = 0.75,
+               outlier.color = "black", outlier.shape = 16) +
+  # garis median dibuat lebih tebal
+  geom_errorbar(data = statistik_deskriptif,
+                aes(x = Kelompok, ymin = Median_IPK, ymax = Median_IPK),
+                inherit.aes = FALSE, width = 0.75, linewidth = 1.2, color = "black") +
+  scale_fill_manual(values = warna_kelompok) +
+  scale_x_discrete(labels = bungkus_label) +
+  labs(title = "Distribusi IPK Berdasarkan Keterlibatan",
+       x = "Kategori Keterlibatan", y = "IPK") +
+  tema_grafik
+
+print(grafik_boxplot)
+```
+
+### 5c. Rata-rata IPK (Diagram Batang)
+
+```{r grafik-mean}
+# Batang diurutkan dari rata-rata IPK tertinggi ke terendah
+grafik_mean <- ggplot(statistik_deskriptif,
+                      aes(x = reorder(Kelompok, -Rata_Rata_IPK), y = Rata_Rata_IPK,
+                          fill = Kelompok)) +
+  geom_col(color = "black", width = 0.7) +
+  geom_errorbar(aes(ymin = Rata_Rata_IPK - Standar_Deviasi,
+                    ymax = Rata_Rata_IPK + Standar_Deviasi),
+                width = 0.2) +
+  scale_fill_manual(values = warna_kelompok) +
+  scale_x_discrete(labels = bungkus_label) +
+  labs(title = "Rata-rata IPK Berdasarkan Keterlibatan",
+       subtitle = "Garis error = ± 1 standar deviasi",
+       x = "Kategori Keterlibatan", y = "Rata-rata IPK") +
+  tema_grafik
+
+print(grafik_mean)
+```
+
+## 6. Uji Asumsi ANOVA
+
+### 6a. Membuat Model ANOVA
+
+```{r model}
+model_anova <- aov(IPK ~ Kelompok, data = data_anova)
+```
+
+### 6b. Normalitas Residual (Shapiro-Wilk)
+
+```{r shapiro}
+shapiro.test(residuals(model_anova))
+```
+
+### 6c. Homogenitas Varians (Levene)
+
+```{r levene}
+leveneTest(IPK ~ Kelompok, data = data_anova)
+```
+
+### 6d. Q-Q Plot Residual
+
+```{r qqplot}
+qqnorm(residuals(model_anova))
+qqline(residuals(model_anova), col = "red")
+```
+
+### 6e. Residual vs Fitted
+
+```{r residual-plot}
+plot(model_anova, which = 1)
+```
+
+## 7. One-Way ANOVA
+
+```{r anova}
+# Model dibuat ulang di sini supaya chunk ini bisa dijalankan sendiri
+model_anova <- aov(IPK ~ Kelompok, data = data_anova)
+
+# Tabel ANOVA standar
+hasil_anova <- summary(model_anova)
+print(hasil_anova)
+
+# Tabel ANOVA versi rstatix (ges = generalized eta squared)
+hasil_anova_rstatix <- anova_test(data_anova, IPK ~ Kelompok)
+print(hasil_anova_rstatix)
+```
+
+## 8. Effect Size
+
+```{r effect-size}
+eta_squared(model_anova)
+```
+
+## 9. Post-Hoc Tukey HSD
+
+```{r tukey, fig.width=9, fig.height=5}
+hasil_tukey <- TukeyHSD(model_anova)
+print(hasil_tukey)
+
+# Grafik Tukey versi ggplot (label tidak terpotong)
+tukey_df <- as.data.frame(hasil_tukey$Kelompok)
+tukey_df$Pasangan <- rownames(tukey_df)
+
+grafik_tukey <- ggplot(tukey_df, aes(x = diff, y = Pasangan)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+  geom_pointrange(aes(xmin = lwr, xmax = upr)) +
+  labs(title = "Tukey HSD: Selisih Rata-rata IPK (CI 95%)",
+       x = "Selisih rata-rata IPK", y = "") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+print(grafik_tukey)
+```
+
+## 10. Welch ANOVA
+
+```{r welch}
+hasil_welch <- welch_anova_test(data_anova, IPK ~ Kelompok)
+print(hasil_welch)
+```
+
+## 11. Games-Howell
+
+```{r games-howell}
+hasil_games_howell <- games_howell_test(data_anova, IPK ~ Kelompok)
+print(hasil_games_howell)
+```
+
+## 12. Menyimpan Hasil
+
+```{r simpan}
+write.csv(statistik_deskriptif, "Statistik_Deskriptif_IPK.csv", row.names = FALSE)
+write.csv(data_anova, "Data_Final_ANOVA.csv", row.names = FALSE)
+
+ggsave("Grafik_Jumlah.png",   grafik_jumlah,  width = 9,  height = 6, dpi = 300)
+ggsave("Boxplot_IPK.png",     grafik_boxplot, width = 9,  height = 6, dpi = 300)
+ggsave("Grafik_Mean_IPK.png", grafik_mean,    width = 9,  height = 6, dpi = 300)
+ggsave("Grafik_Tukey.png",    grafik_tukey,   width = 10, height = 6, dpi = 300)
+
+cat("SELESAI. File disimpan di:", getwd(), "\n")
+```
